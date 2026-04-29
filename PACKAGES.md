@@ -170,6 +170,164 @@ sudo systemctl enable --now tlp
 `tlp` allonge sensiblement l'autonomie sur la batterie d'origine, souvent
 fatiguée sur ces machines.
 
+## 6 bis. Mise en veille (suspend) sur HP Chromebook 14 x86
+
+Sur la version x86 du HP Chromebook 14 (Haswell, Celeron 2955U / Falco), la
+mise en veille S3 ne fonctionne pas d'origine sous Linux : le système se
+fige, l'écran reste noir au réveil, ou la machine redémarre. Le coreboot/
+Depthcharge livré par Google n'expose pas un ACPI S3 standard et le noyau
+choisit par défaut le mode `s2idle` (veille moderne) qui souffre lui aussi
+de wakeups parasites (clavier EC, contrôleur USB xHCI, module `cyapa`).
+
+### Paquets nécessaires
+
+```bash
+# .deb
+sudo apt install -y pm-utils systemd console-setup grub2-common
+
+# .rpm
+sudo dnf install -y systemd grub2-tools
+```
+
+### a) Forcer le mode de veille
+
+Vérifier les modes supportés par le noyau :
+
+```bash
+cat /sys/power/mem_sleep
+# sortie typique : [s2idle] deep   ou   s2idle [deep]
+```
+
+Si `deep` (S3) est disponible mais non sélectionné, il est plus stable sur
+ce modèle. Forcer `deep` au boot via les paramètres du noyau dans
+`/etc/default/grub` :
+
+```text
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash mem_sleep_default=deep intel_idle.max_cstate=1"
+```
+
+Puis :
+
+```bash
+# .deb
+sudo update-grub
+
+# .rpm
+sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+```
+
+`intel_idle.max_cstate=1` empêche le SoC Haswell de plonger dans des
+C-states profonds dont le réveil est cassé sur ce firmware.
+
+### b) Décharger les modules problématiques avant la veille
+
+Les modules `cyapa` (trackpad), `ehci_pci` et parfois `iwlwifi` empêchent
+un réveil propre. Créer `/etc/systemd/system/chromebook-suspend.service` :
+
+```ini
+[Unit]
+Description=Workaround suspend HP Chromebook 14 x86
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/modprobe -r cyapa
+ExecStart=/usr/bin/sh -c 'echo 0 > /sys/module/iwlwifi/parameters/power_save || true'
+ExecStop=/usr/sbin/modprobe cyapa
+
+[Install]
+WantedBy=sleep.target
+```
+
+Activer :
+
+```bash
+sudo systemctl enable chromebook-suspend.service
+```
+
+### c) Désactiver les wakeups parasites de l'EC
+
+L'Embedded Controller (clavier/lid) génère des interruptions qui réveillent
+immédiatement la machine. Lister les sources :
+
+```bash
+cat /proc/acpi/wakeup
+```
+
+Les sources notées `enabled` à éviter sont typiquement `LID0`, `EHC1`,
+`XHC1`, `GLAN`. Les désactiver dynamiquement :
+
+```bash
+for src in EHC1 XHC1 GLAN; do
+    grep -q "^$src.*enabled" /proc/acpi/wakeup && \
+        echo "$src" | sudo tee /proc/acpi/wakeup
+done
+```
+
+Pour rendre cela persistant, créer
+`/etc/systemd/system/chromebook-wakeups.service` :
+
+```ini
+[Unit]
+Description=Disable spurious wakeups on HP Chromebook 14
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for s in EHC1 XHC1 GLAN; do grep -q "^$s.*enabled" /proc/acpi/wakeup && echo $s > /proc/acpi/wakeup; done'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now chromebook-wakeups.service
+```
+
+> Garder `LID0` activé : c'est lui qui réveille la machine à l'ouverture
+> du capot.
+
+### d) Comportement à la fermeture du capot
+
+Configurer `systemd-logind` dans `/etc/systemd/logind.conf` :
+
+```ini
+HandleLidSwitch=suspend
+HandleLidSwitchExternalPower=suspend
+HandleLidSwitchDocked=ignore
+IdleAction=suspend
+IdleActionSec=15min
+```
+
+Recharger :
+
+```bash
+sudo systemctl restart systemd-logind
+```
+
+### e) Bind i3 pour la mise en veille manuelle
+
+Ajouter dans le `config` i3 :
+
+```text
+bindsym $mod+Shift+s exec systemctl suspend
+```
+
+### f) Diagnostic en cas d'échec de réveil
+
+```bash
+journalctl -b -1 -k | grep -iE 'suspend|resume|pm:'
+sudo dmesg | grep -iE 'PM:|ACPI|wakeup'
+sudo cat /sys/kernel/debug/wakeup_sources | sort -k6 -n -r | head
+```
+
+Si le noyau journalise `ACPI: Waking up from system sleep state S3` mais
+que l'écran reste noir, ajouter `i915.enable_psr=0` aux paramètres GRUB
+de l'étape (a) — la fonction « Panel Self Refresh » du GPU Haswell
+intégré est bogguée sur le panneau du HP14.
+
 ## 7. Touches multimédia et raccourcis Chromebook
 
 Le clavier du Chromebook expose des touches `XF86` (luminosité, volume,
@@ -250,5 +408,6 @@ sudo modprobe cyapa
 | i3                 | `i3 i3status i3lock dmenu picom`                | `i3 i3status i3lock dmenu picom`             |
 | Audio              | `alsa-utils alsa-ucm-conf`                      | `alsa-utils alsa-ucm`                        |
 | Énergie            | `tlp tlp-rdw powertop`                          | `tlp tlp-rdw powertop`                       |
+| Veille (S3/S2idle) | `pm-utils systemd grub2-common` + GRUB tweaks   | `systemd grub2-tools` + GRUB tweaks          |
 | Bluetooth          | `bluez blueman`                                 | `bluez blueman`                              |
 | Diagnostic         | `inxi lshw lm-sensors`                          | `inxi lshw lm_sensors`                       |
